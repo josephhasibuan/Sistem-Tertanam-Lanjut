@@ -1,0 +1,2064 @@
+/* ============================================================================
+ *  Environmental Air Quality & Microclimate Monitoring System
+ *  TEE3160 - Proyek Akhir
+ *
+ *  Hardware : ESP32 DevKit, GP2Y1014AU (debu), BME680 (eCO2/bVOC/IAQ, T, RH, P),
+ *             LED hijau/kuning/merah, buzzer aktif
+ *  RTOS     : FreeRTOS (bawaan ESP32 Arduino core)
+ *  Cloud    : ThingsBoard via MQTT
+ *
+ *  Arsitektur task (lihat README.md):
+ *    AcquisitionTask -> qSample -> ProcessingTask -> qAlert  -> AlertTask (LED/buzzer)
+ *                                                -> qOutbox -> CommTask  (MQTT / offline buffer)
+ *                                                -> qLog    -> LoggerTask (Serial + LittleFS) -> qOutbox
+ *    ConsoleTask : perintah Serial untuk controlled input & fault injection
+ *
+ *  Library (Library Manager):
+ *    - bsec2 (Bosch Sensortec)  + BME68x Sensor library (Bosch Sensortec)
+ *    - PubSubClient (Nick O'Leary)
+ *    - ArduinoJson (Benoit Blanchon) versi 7.x
+ *
+ *  VERSI TANPA LED EKSTERNAL & BUZZER: set USE_LED_BUZZER = 0 (lihat bagian
+ *  "Indikator lokal"). Peringatan lokal tampil di Serial dan LED bawaan GPIO2.
+ *  Setelah LED & buzzer dipasang, cukup ubah USE_LED_BUZZER menjadi 1.
+ *
+ *  VERSI SATU FILE: seluruh kode digabung di file ini. Cukup buat sketch baru
+ *  bernama AirQualityMonitor, hapus isinya, lalu paste seluruh file ini.
+ *  Bagian yang WAJIB diedit: "KONFIGURASI PROYEK" (Wi-Fi & token ThingsBoard).
+ * ==========================================================================*/
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <LittleFS.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <bsec2.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
+#include <stdarg.h>
+#include <math.h>
+#include <time.h>
+
+// ############################################################################
+//  KONFIGURASI PROYEK (config.h)
+// ############################################################################
+/* ============================================================================
+ *  KONFIGURASI PROYEK - Environmental Air Quality & Microclimate Monitoring
+ *  Ubah nilai di file ini saja. Threshold juga bisa diubah dari ThingsBoard
+ *  (shared attributes) dan akan divalidasi lokal sebelum dipakai.
+ * ==========================================================================*/
+
+#define FW_VERSION   "1.0.0"
+#define DEVICE_MODEL "ESP32 + GP2Y1014AU + BME680"
+
+// ---------------- Wi-Fi ----------------
+#define WIFI_SSID    "dasar cheap"
+#define WIFI_PASS    "itsmemario"
+
+// ---------------- ThingsBoard (MQTT) ----------------
+#define TB_HOST      "mqtt.thingsboard.cloud"     // atau thingsboard.cloud / IP server lokal
+#define TB_PORT      1883
+#define TB_TOKEN     "vfdoLaFgKtFcQ9SUeLKc" // Device > Copy access token
+
+// ---------------- NTP (timestamp asli untuk store-and-forward) ----------------
+#define NTP_SERVER1  "pool.ntp.org"
+#define NTP_SERVER2  "time.google.com"
+
+// ---------------- Pin ----------------
+#define PIN_I2C_SDA     21
+#define PIN_I2C_SCL     22
+#define PIN_DUST_LED    4    // GP2Y pin 3 (LED), aktif LOW
+#define PIN_DUST_AO     34   // GP2Y pin 5 (Vo) lewat R1 10k seri. WAJIB pin ADC1 (32-39)
+#define PIN_LED_GREEN   25
+#define PIN_LED_YELLOW  26
+#define PIN_LED_RED     27
+#define PIN_BUZZER      14
+#define BUZZER_ACTIVE_HIGH 1 // 1 = buzzer bunyi saat pin HIGH
+
+// ---------------- Indikator lokal ----------------
+// USE_LED_BUZZER  : 0 = LED eksternal & buzzer BELUM dipasang (pin 25/26/27/14 tidak disentuh)
+//                   1 = sudah dipasang (ubah ke 1 setelah komponen dirangkai)
+// USE_ONBOARD_LED : 1 = pakai LED biru bawaan board (GPIO2) sebagai indikator sementara
+//                   NORMAL = mati, WARNING = kedip lambat, CRITICAL = kedip cepat,
+//                   SENSOR_FAULT = nyala terus
+#define USE_LED_BUZZER   1
+#define USE_ONBOARD_LED  1
+#define PIN_ONBOARD_LED  2
+
+// ---------------- GP2Y1014AU (debu) ----------------
+// Pembagi tegangan: Vo -> R1 -> ADC -> R2 -> GND. Rasio = (R1 + R2) / R2
+// Mode baca RATA-RATA SIKLUS: sensor yang dipakai mengeluarkan pulsa di waktu tidak tetap,
+// jadi yang dibaca adalah rata-rata tegangan Vo selama DUST_PULSES siklus LED (10 ms/siklus).
+// Hasilnya indeks debu (estimasi), bukan PM2.5 terkalibrasi sesuai datasheet.
+#define DUST_DIVIDER_RATIO    1.0f    // R1 10k hanya pengaman seri, tanpa R2 ke GND
+#define DUST_ADC_FLOOR_MV     160     // ADC ESP32 membaca ~142 mV saat input 0 V (zona buta)
+#define DUST_VOC_DEFAULT_MV   142.0f  // rata-rata Vo di udara bersih (kalibrasi: perintah "calib dust")
+#define DUST_SENS_MV_PER_UG   5.0f    // faktor konversi mV rata-rata -> ug/m3 (perkiraan, kalibrasi bila ada alat acuan)
+#define DUST_PULSES           10      // jumlah siklus LED per sampel
+#define DUST_PERIOD_MS        1000    // periode sampling debu
+#define DUST_MIN_VALID_MV     0.0f    // nonaktif: 0 V = udara bersih pada sensor ini (tidak bisa dibedakan dari kabel lepas)
+#define DUST_MAX_VALID_MV     3000.0f // rata-rata di atas ini = ADC jenuh -> OUT_OF_RANGE
+#define DUST_MAX_UG           600.0f  // batas atas rentang ukur yang wajar
+#define DUST_AVG_WINDOW       10      // moving average 10 sampel (10 detik)
+#define DUST_STALE_COUNT      30      // 30 bacaan ADC identik berturut-turut -> STALE
+#define DUST_TIMEOUT_MS       3000
+
+// ---------------- BME680 (BSEC2) ----------------
+#define BME_TEMP_OFFSET_C     1.3255f // koreksi self-heating (default Bosch untuk LP); sesuaikan dengan termometer
+#define ENV_TIMEOUT_MS        12000   // BSEC LP output tiap 3 s
+#define ENV_RETRY_MS          5000    // re-init sensor bila fault
+#define ENV_STALE_COUNT       20      // 20 output (60 s) T/RH/P identik persis -> STALE
+#define ENV_AVG_WINDOW        3
+#define BSEC_STATE_SAVE_MS    (6UL * 3600UL * 1000UL)
+
+#define BOOT_GRACE_MS         15000   // sebelum ini "NO_DATA" belum dianggap timeout
+
+// ---------------- Threshold default ----------------
+// PM (ug/m3) mengacu batas ISPU PM2.5: >55.4 tidak sehat, >150.4 sangat tidak sehat
+#define TH_PM_WARN      55.4f
+#define TH_PM_CRIT      150.4f
+#define TH_PM_HYST      5.0f
+// eCO2 (ppm)
+#define TH_CO2_WARN     1000.0f
+#define TH_CO2_CRIT     2000.0f
+#define TH_CO2_HYST     100.0f
+// Suhu (C), hanya batas atas
+#define TH_TEMP_WARN    32.0f
+#define TH_TEMP_CRIT    35.0f
+#define TH_TEMP_HYST    0.5f
+// Kelembapan (%RH), batas atas dan bawah
+#define TH_HUM_WARN_HI  80.0f
+#define TH_HUM_CRIT_HI  90.0f
+#define TH_HUM_WARN_LO  30.0f
+#define TH_HUM_CRIT_LO  20.0f
+#define TH_HUM_HYST     3.0f
+
+// ---------------- Periode ----------------
+#define PROCESS_PERIOD_MS        1000
+#define TELEMETRY_PERIOD_S_DEF   5
+#define HEALTH_PERIOD_MS         30000
+#define DIAG_PERIOD_MS           30000
+#define ALERT_TICK_MS            50
+
+// ---------------- Komunikasi ----------------
+#define MQTT_BACKOFF_MIN_MS      1000
+#define MQTT_BACKOFF_MAX_MS      60000
+#define WIFI_RETRY_MS            15000
+#define MQTT_BUFFER_SIZE         1024
+#define DRAIN_BATCH              5      // pesan buffer per putaran kirim ulang
+#define DRAIN_INTERVAL_MS        250
+
+// ---------------- Offline buffer (store-and-forward, di RAM) ----------------
+#define BUF_EVENT_CAP            60
+#define BUF_TELEMETRY_CAP        240
+#define BUF_TELEMETRY_DECIMATION 3      // saat offline simpan 1 dari 3 telemetry (240 x 15 s = 60 menit)
+
+// ---------------- Logging (LittleFS) ----------------
+#define LOG_FILE        "/events.log"
+#define LOG_FILE_OLD    "/events.old"
+#define LOG_MAX_BYTES   65536
+
+// ---------------- FreeRTOS: prioritas & stack ----------------
+#define PRIO_ALERT        5
+#define PRIO_PROCESSING   4
+#define PRIO_ACQUISITION  4
+#define PRIO_COMM         0
+#define PRIO_LOGGER       1
+#define PRIO_CONSOLE      1
+
+#define STACK_ACQUISITION 12288  // BSEC2 butuh stack besar
+#define STACK_PROCESSING  6144
+#define STACK_ALERT       3072
+#define STACK_COMM        8192
+#define STACK_LOGGER      6144
+#define STACK_CONSOLE     4096
+
+#define QLEN_SAMPLE  20
+#define QLEN_ALERT   8
+#define QLEN_LOG     30
+#define QLEN_OUTBOX  30
+
+// ############################################################################
+//  TIPE DATA & DEKLARASI (app_types.h)
+// ############################################################################
+// ============================================================================
+//  Enum
+// ============================================================================
+// Urutan penting: semua nilai >= Q_OUT_OF_RANGE dianggap tidak valid (fault)
+enum Quality : uint8_t {
+  Q_OK = 0,
+  Q_WARMUP,        // valid tapi belum stabil (BSEC acc 0 / filter belum penuh) -> tidak diklasifikasi
+  Q_NO_DATA,       // belum ada data sejak boot (masih masa tenggang)
+  Q_OUT_OF_RANGE,
+  Q_STALE,
+  Q_TIMEOUT,
+  Q_FAULT
+};
+
+enum EnvState : uint8_t { ST_NORMAL = 0, ST_WARNING = 1, ST_CRITICAL = 2, ST_SENSOR_FAULT = 3 };
+enum Severity : uint8_t { SEV_INFO = 0, SEV_WARNING, SEV_CRITICAL };
+enum SampleSource : uint8_t { SRC_DUST = 0, SRC_ENV = 1 };
+enum Channel : uint8_t { CH_PM = 0, CH_CO2, CH_TEMP, CH_HUM, CH_COUNT };
+enum MsgType : uint8_t { MSG_TELEMETRY = 0, MSG_EVENT = 1 };
+
+// ============================================================================
+//  Struktur data antar-task
+// ============================================================================
+
+// AcquisitionTask -> ProcessingTask (qSample)
+struct RawSample {
+  uint8_t  source;      // SampleSource
+  uint8_t  drvOk;       // 1 = driver/bus OK, 0 = error
+  uint8_t  co2Acc;
+  uint8_t  iaqAcc;
+  uint32_t seq;         // nomor urut per sumber
+  int64_t  tUs;         // timestamp esp_timer (us sejak boot)
+  // GP2Y
+  uint16_t adcMv;       // median tegangan di pin ADC (mV)
+  float    dustMv;      // tegangan di output sensor (setelah kompensasi pembagi)
+  // BME680 / BSEC
+  float co2, bvoc, iaq, temp, hum, presHpa;
+};
+
+// ProcessingTask -> AlertTask (qAlert)
+struct AlertCmd {
+  uint8_t state;        // EnvState
+  uint8_t envLevel;     // 0..2 dari sensor yang valid
+  int64_t detectUs;     // kapan kondisi terdeteksi (untuk ukur alert latency)
+};
+
+struct EventRec {
+  char    type[24];
+  uint8_t severity;
+  char    msg[72];
+};
+
+// Semua task -> LoggerTask (qLog)
+struct LogMsg {
+  uint8_t  isEvent;
+  int64_t  uptimeMs;
+  EventRec ev;
+  char     text[128];
+};
+
+struct TelemetryRec {
+  float    pm, pmMv, co2, bvoc, iaq, temp, hum, pres;
+  uint8_t  q[CH_COUNT];
+  uint8_t  state, envLevel, co2Acc, sim;
+  uint32_t seq;
+};
+
+// ProcessingTask / LoggerTask -> CommTask (qOutbox) dan offline buffer
+struct OutMsg {
+  uint8_t type;         // MsgType
+  int64_t uptimeMs;     // waktu asli kejadian/pengukuran
+  union {
+    TelemetryRec t;
+    EventRec     e;
+  };
+};
+
+// ============================================================================
+//  Konfigurasi (shared resource, dilindungi mtxConfig)
+// ============================================================================
+struct Thresholds {
+  float warnHigh, critHigh;   // NAN = nonaktif
+  float warnLow,  critLow;    // NAN = nonaktif
+  float hyst;
+};
+
+struct AppConfig {
+  Thresholds th[CH_COUNT];
+  uint16_t   telemetryPeriodS;
+  bool       buzzerEnabled;
+};
+
+// Controlled input & fault injection dari Serial console (dilindungi mtxSim)
+struct SimOverrides {
+  bool  on[CH_COUNT];
+  float val[CH_COUNT];
+  bool  forceFaultDust;
+  bool  forceFaultEnv;
+};
+
+// Statistik untuk evidence timing/resource (ditulis oleh pemiliknya masing-masing)
+struct SystemStats {
+  volatile uint32_t dustSamples, envSamples;
+  volatile uint32_t missedDustSamples, seqGaps, tsErrors, sampleDropped;
+  volatile uint32_t jitterLastUs, jitterMaxUs;
+  volatile uint32_t alertLatencyLastUs, alertLatencyMaxUs;
+  volatile uint32_t mqttReconnects, mqttPublishFail, lastReconnectMs;
+  volatile uint32_t bufOverflow, logDropped, outboxDropped, bufFlushed;
+  volatile int32_t  rssi;
+  volatile uint8_t  wifiOnline, mqttOnline, ntpSynced;
+  volatile uint8_t  envState, envLevel;
+  volatile uint8_t  chQ[CH_COUNT];
+  volatile float    chVal[CH_COUNT];
+  volatile float    lastDustMv;
+};
+
+// Moving average (filter ProcessingTask)
+struct MovAvg {
+  float   buf[16];
+  uint8_t win = 1, n = 0, idx = 0;
+  float   sum = 0;
+  void  init(uint8_t w) { win = (w < 1) ? 1 : (w > 16 ? 16 : w); reset(); }
+  void  reset() { n = 0; idx = 0; sum = 0; }
+  float add(float v) {
+    if (n == win) sum -= buf[idx]; else n++;
+    buf[idx] = v;
+    sum += v;
+    idx = (idx + 1) % win;
+    return sum / n;
+  }
+  float mean() const { return n ? sum / n : NAN; }
+};
+
+// Ring buffer (offline buffer)
+struct Ring {
+  OutMsg *buf;
+  size_t  cap, head, count;   // head = indeks tertua
+  bool push(const OutMsg &m) {
+    bool overflow = false;
+    if (count == cap) { head = (head + 1) % cap; count--; overflow = true; }
+    buf[(head + count) % cap] = m;
+    count++;
+    return !overflow;
+  }
+  bool peek(OutMsg &m) const { if (!count) return false; m = buf[head]; return true; }
+  void pop() { if (count) { head = (head + 1) % cap; count--; } }
+};
+
+inline bool qualityIsFault(uint8_t q) { return q >= Q_OUT_OF_RANGE; }
+inline bool qualityHasValue(uint8_t q) { return q == Q_OK || q == Q_WARMUP; }
+
+// ============================================================================
+//  Objek global (didefinisikan di app_shared.cpp)
+// ============================================================================
+extern QueueHandle_t     qSample, qAlert, qLog, qOutbox;
+extern SemaphoreHandle_t mtxConfig, mtxSim;
+extern TaskHandle_t      hAcq, hProc, hAlert, hComm, hLogger, hConsole;
+extern SystemStats       gStats;
+extern volatile float    gDustVocMv;
+extern volatile bool     gNetForcedOff;
+extern volatile bool     gBuzzerMuted;
+extern volatile bool     gDumpLogRequest;
+extern volatile bool     gClearLogRequest;
+
+// ============================================================================
+//  Helper (app_shared.cpp)
+// ============================================================================
+int64_t     uptimeMs();
+void        setBootEpochMs(int64_t v);
+int64_t     getBootEpochMs();                    // 0 = belum sinkron NTP
+
+void        logf(const char *fmt, ...);
+void        emitEvent(const char *type, Severity sev, const char *fmt, ...);
+
+const char *qualityStr(uint8_t q);
+const char *stateStr(uint8_t s);
+const char *levelStr(uint8_t l);
+const char *sevStr(uint8_t s);
+const char *channelName(uint8_t ch);
+const char *resetReasonStr();
+
+void        configDefaults(AppConfig &c);
+void        configInit();                        // muat dari NVS / default
+AppConfig   configGet();
+void        configSet(const AppConfig &c);
+void        configSave(const AppConfig &c);
+bool        configValidate(const AppConfig &c, char *reason, size_t n);
+
+SimOverrides simGet();
+void         simSet(const SimOverrides &s);
+
+void        dustVocLoad();
+void        dustVocSave(float mv);
+
+// Offline buffer (store-and-forward)
+void   obInit();
+bool   obPush(const OutMsg &m);   // false = ada data lama terbuang (overflow)
+bool   obPeek(OutMsg &m);         // pesan tertua (event didahulukan)
+void   obPop();                   // buang pesan yang terakhir di-peek
+size_t obDepth();
+size_t obEventDepth();
+size_t obTelemetryDepth();
+
+// Task entry
+void acquisitionTask(void *arg);
+void processingTask(void *arg);
+void alertTask(void *arg);
+void commTask(void *arg);
+void loggerTask(void *arg);
+void consoleTask(void *arg);
+
+// ############################################################################
+//  OBJEK GLOBAL & HELPER (app_shared.cpp)
+// ############################################################################
+// Objek global, helper logging/event, konfigurasi (NVS), dan simulasi.
+QueueHandle_t     qSample = nullptr, qAlert = nullptr, qLog = nullptr, qOutbox = nullptr;
+SemaphoreHandle_t mtxConfig = nullptr, mtxSim = nullptr;
+TaskHandle_t      hAcq = nullptr, hProc = nullptr, hAlert = nullptr, hComm = nullptr,
+                  hLogger = nullptr, hConsole = nullptr;
+SystemStats       gStats;
+volatile float    gDustVocMv      = DUST_VOC_DEFAULT_MV;
+volatile bool     gNetForcedOff   = false;
+volatile bool     gBuzzerMuted    = false;
+volatile bool     gDumpLogRequest = false;
+volatile bool     gClearLogRequest = false;
+
+static AppConfig    sConfig;
+static SimOverrides sSim;
+static int64_t      sBootEpochMs = 0;
+static portMUX_TYPE sEpochMux = portMUX_INITIALIZER_UNLOCKED;
+
+#define CONFIG_VERSION 1
+
+// ---------------------------------------------------------------------------
+int64_t uptimeMs() { return esp_timer_get_time() / 1000; }
+
+void setBootEpochMs(int64_t v) {
+  portENTER_CRITICAL(&sEpochMux);
+  sBootEpochMs = v;
+  portEXIT_CRITICAL(&sEpochMux);
+}
+
+int64_t getBootEpochMs() {
+  portENTER_CRITICAL(&sEpochMux);
+  int64_t v = sBootEpochMs;
+  portEXIT_CRITICAL(&sEpochMux);
+  return v;
+}
+
+// ---------------------------------------------------------------------------
+// Semua output teks lewat LoggerTask (Serial hanya ditulis satu task).
+// Non-blocking: kalau antrean penuh, pesan dibuang dan dihitung.
+void logf(const char *fmt, ...) {
+  if (!qLog) return;
+  LogMsg m;
+  memset(&m, 0, sizeof(m));
+  m.isEvent  = 0;
+  m.uptimeMs = uptimeMs();
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(m.text, sizeof(m.text), fmt, ap);
+  va_end(ap);
+  if (xQueueSend(qLog, &m, 0) != pdTRUE) gStats.logDropped++;
+}
+
+// Event: dicatat LoggerTask (Serial + LittleFS), lalu diteruskan ke CommTask.
+void emitEvent(const char *type, Severity sev, const char *fmt, ...) {
+  if (!qLog) return;
+  LogMsg m;
+  memset(&m, 0, sizeof(m));
+  m.isEvent  = 1;
+  m.uptimeMs = uptimeMs();
+  strlcpy(m.ev.type, type, sizeof(m.ev.type));
+  m.ev.severity = sev;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(m.ev.msg, sizeof(m.ev.msg), fmt, ap);
+  va_end(ap);
+  // Event penting: tunggu sebentar bila antrean penuh
+  if (xQueueSend(qLog, &m, pdMS_TO_TICKS(20)) != pdTRUE) gStats.logDropped++;
+}
+
+// ---------------------------------------------------------------------------
+const char *qualityStr(uint8_t q) {
+  switch (q) {
+    case Q_OK:           return "OK";
+    case Q_WARMUP:       return "WARMUP";
+    case Q_NO_DATA:      return "NO_DATA";
+    case Q_OUT_OF_RANGE: return "OUT_OF_RANGE";
+    case Q_STALE:        return "STALE";
+    case Q_TIMEOUT:      return "TIMEOUT";
+    case Q_FAULT:        return "FAULT";
+    default:             return "?";
+  }
+}
+
+const char *stateStr(uint8_t s) {
+  switch (s) {
+    case ST_NORMAL:       return "NORMAL";
+    case ST_WARNING:      return "WARNING";
+    case ST_CRITICAL:     return "CRITICAL";
+    case ST_SENSOR_FAULT: return "SENSOR_FAULT";
+    default:              return "?";
+  }
+}
+
+const char *levelStr(uint8_t l) { return l >= 2 ? "CRITICAL" : (l == 1 ? "WARNING" : "NORMAL"); }
+
+const char *sevStr(uint8_t s) {
+  switch (s) {
+    case SEV_INFO:     return "INFO";
+    case SEV_WARNING:  return "WARNING";
+    case SEV_CRITICAL: return "CRITICAL";
+    default:           return "?";
+  }
+}
+
+const char *channelName(uint8_t ch) {
+  switch (ch) {
+    case CH_PM:   return "pm";
+    case CH_CO2:  return "co2";
+    case CH_TEMP: return "temp";
+    case CH_HUM:  return "hum";
+    default:      return "?";
+  }
+}
+
+const char *resetReasonStr() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "POWERON";
+    case ESP_RST_SW:       return "SOFTWARE";
+    case ESP_RST_PANIC:    return "PANIC";
+    case ESP_RST_INT_WDT:  return "INT_WDT";
+    case ESP_RST_TASK_WDT: return "TASK_WDT";
+    case ESP_RST_WDT:      return "WDT";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_DEEPSLEEP:return "DEEPSLEEP";
+    case ESP_RST_EXT:      return "EXTERNAL";
+    default:               return "OTHER";
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  Konfigurasi
+// ---------------------------------------------------------------------------
+void configDefaults(AppConfig &c) {
+  memset(&c, 0, sizeof(c));
+  c.th[CH_PM]   = { TH_PM_WARN,     TH_PM_CRIT,     NAN,            NAN,            TH_PM_HYST };
+  c.th[CH_CO2]  = { TH_CO2_WARN,    TH_CO2_CRIT,    NAN,            NAN,            TH_CO2_HYST };
+  c.th[CH_TEMP] = { TH_TEMP_WARN,   TH_TEMP_CRIT,   NAN,            NAN,            TH_TEMP_HYST };
+  c.th[CH_HUM]  = { TH_HUM_WARN_HI, TH_HUM_CRIT_HI, TH_HUM_WARN_LO, TH_HUM_CRIT_LO, TH_HUM_HYST };
+  c.telemetryPeriodS = TELEMETRY_PERIOD_S_DEF;
+  c.buzzerEnabled    = true;
+}
+
+static bool inRange(float v, float lo, float hi) { return !isnan(v) && v >= lo && v <= hi; }
+
+// Validasi lokal sebelum threshold dipakai (termasuk yang datang dari ThingsBoard)
+bool configValidate(const AppConfig &c, char *reason, size_t n) {
+  static const float lo[CH_COUNT] = { 1.0f,    400.0f,   -20.0f, 0.0f };
+  static const float hi[CH_COUNT] = { 1000.0f, 10000.0f,  60.0f, 100.0f };
+
+  for (uint8_t ch = 0; ch < CH_COUNT; ch++) {
+    const Thresholds &t = c.th[ch];
+    const char *nm = channelName(ch);
+    bool hasHi = !isnan(t.warnHigh) || !isnan(t.critHigh);
+    bool hasLo = !isnan(t.warnLow)  || !isnan(t.critLow);
+
+    if (hasHi) {
+      if (!inRange(t.warnHigh, lo[ch], hi[ch]) || !inRange(t.critHigh, lo[ch], hi[ch])) {
+        snprintf(reason, n, "%s high threshold di luar rentang %.0f..%.0f", nm, lo[ch], hi[ch]);
+        return false;
+      }
+      if (t.warnHigh >= t.critHigh) { snprintf(reason, n, "%s: warn harus < crit", nm); return false; }
+    }
+    if (hasLo) {
+      if (!inRange(t.warnLow, lo[ch], hi[ch]) || !inRange(t.critLow, lo[ch], hi[ch])) {
+        snprintf(reason, n, "%s low threshold di luar rentang", nm);
+        return false;
+      }
+      if (t.critLow >= t.warnLow) { snprintf(reason, n, "%s: crit_low harus < warn_low", nm); return false; }
+      if (hasHi && t.warnLow >= t.warnHigh) { snprintf(reason, n, "%s: warn_low harus < warn_high", nm); return false; }
+    }
+    if (isnan(t.hyst) || t.hyst < 0) { snprintf(reason, n, "%s: hysteresis tidak valid", nm); return false; }
+    if (hasHi && t.hyst >= (t.critHigh - t.warnHigh)) {
+      snprintf(reason, n, "%s: hysteresis terlalu besar", nm);
+      return false;
+    }
+  }
+  if (c.telemetryPeriodS < 2 || c.telemetryPeriodS > 300) {
+    snprintf(reason, n, "telemetry_period_s harus 2..300");
+    return false;
+  }
+  snprintf(reason, n, "ok");
+  return true;
+}
+
+void configInit() {
+  if (!mtxConfig) mtxConfig = xSemaphoreCreateMutex();
+  if (!mtxSim)    mtxSim    = xSemaphoreCreateMutex();
+  memset(&sSim, 0, sizeof(sSim));
+
+  AppConfig c;
+  configDefaults(c);
+
+  Preferences p;
+  p.begin("cfg", true);
+  uint8_t ver = p.getUChar("ver", 0);
+  size_t  len = p.getBytesLength("cfg");
+  bool loaded = false;
+  if (ver == CONFIG_VERSION && len == sizeof(AppConfig)) {
+    AppConfig tmp;
+    p.getBytes("cfg", &tmp, sizeof(tmp));
+    char reason[64];
+    if (configValidate(tmp, reason, sizeof(reason))) { c = tmp; loaded = true; }
+  }
+  p.end();
+
+  xSemaphoreTake(mtxConfig, portMAX_DELAY);
+  sConfig = c;
+  xSemaphoreGive(mtxConfig);
+  Serial.printf("[CFG] %s\n", loaded ? "konfigurasi dimuat dari NVS" : "memakai konfigurasi default");
+}
+
+AppConfig configGet() {
+  AppConfig c;
+  xSemaphoreTake(mtxConfig, portMAX_DELAY);
+  c = sConfig;
+  xSemaphoreGive(mtxConfig);
+  return c;
+}
+
+void configSet(const AppConfig &c) {
+  xSemaphoreTake(mtxConfig, portMAX_DELAY);
+  sConfig = c;
+  xSemaphoreGive(mtxConfig);
+}
+
+void configSave(const AppConfig &c) {
+  Preferences p;
+  p.begin("cfg", false);
+  p.putUChar("ver", CONFIG_VERSION);
+  p.putBytes("cfg", &c, sizeof(c));
+  p.end();
+}
+
+// ---------------------------------------------------------------------------
+SimOverrides simGet() {
+  SimOverrides s;
+  xSemaphoreTake(mtxSim, portMAX_DELAY);
+  s = sSim;
+  xSemaphoreGive(mtxSim);
+  return s;
+}
+
+void simSet(const SimOverrides &s) {
+  xSemaphoreTake(mtxSim, portMAX_DELAY);
+  sSim = s;
+  xSemaphoreGive(mtxSim);
+}
+
+// ---------------------------------------------------------------------------
+void dustVocLoad() {
+  Preferences p;
+  p.begin("dust", true);
+  gDustVocMv = p.getFloat("voc", DUST_VOC_DEFAULT_MV);
+  p.end();
+}
+
+void dustVocSave(float mv) {
+  gDustVocMv = mv;
+  Preferences p;
+  p.begin("dust", false);
+  p.putFloat("voc", mv);
+  p.end();
+}
+
+// ############################################################################
+//  OFFLINE BUFFER (offline_buffer.cpp)
+// ############################################################################
+// Store-and-forward buffer di RAM: ring event & ring telemetry, dilindungi mutex.
+//  - Event selalu disimpan; bila penuh, event tertua dibuang.
+//  - Telemetry disimpan 1 dari BUF_TELEMETRY_DECIMATION; bila penuh, tertua dibuang.
+//  - Saat kirim ulang event didahulukan; setiap pesan membawa timestamp asli.
+//  push/peek/pop hanya dipanggil berurutan dari CommTask.
+static OutMsg obEvStore[BUF_EVENT_CAP];
+static OutMsg obTelStore[BUF_TELEMETRY_CAP];
+static Ring   obEvRing  = { obEvStore,  BUF_EVENT_CAP,     0, 0 };
+static Ring   obTelRing = { obTelStore, BUF_TELEMETRY_CAP, 0, 0 };
+static SemaphoreHandle_t obMtx = nullptr;
+static uint32_t obTelCounter = 0;
+static int8_t   obPeeked = -1;   // 0 = event, 1 = telemetry
+
+void obInit() { if (!obMtx) obMtx = xSemaphoreCreateMutex(); }
+
+bool obPush(const OutMsg &m) {
+  bool ok = true;
+  xSemaphoreTake(obMtx, portMAX_DELAY);
+  if (m.type == MSG_EVENT) ok = obEvRing.push(m);
+  else if ((obTelCounter++ % BUF_TELEMETRY_DECIMATION) == 0) ok = obTelRing.push(m);
+  xSemaphoreGive(obMtx);
+  return ok;
+}
+
+bool obPeek(OutMsg &m) {
+  bool ok;
+  xSemaphoreTake(obMtx, portMAX_DELAY);
+  if (obEvRing.peek(m))       { obPeeked = 0; ok = true; }
+  else if (obTelRing.peek(m)) { obPeeked = 1; ok = true; }
+  else                        { obPeeked = -1; ok = false; }
+  xSemaphoreGive(obMtx);
+  return ok;
+}
+
+void obPop() {
+  xSemaphoreTake(obMtx, portMAX_DELAY);
+  if (obPeeked == 0) obEvRing.pop();
+  else if (obPeeked == 1) obTelRing.pop();
+  obPeeked = -1;
+  xSemaphoreGive(obMtx);
+}
+
+size_t obEventDepth() {
+  xSemaphoreTake(obMtx, portMAX_DELAY);
+  size_t n = obEvRing.count;
+  xSemaphoreGive(obMtx);
+  return n;
+}
+
+size_t obTelemetryDepth() {
+  xSemaphoreTake(obMtx, portMAX_DELAY);
+  size_t n = obTelRing.count;
+  xSemaphoreGive(obMtx);
+  return n;
+}
+
+size_t obDepth() { return obEventDepth() + obTelemetryDepth(); }
+
+// ############################################################################
+//  ACQUISITION TASK (task_acquisition.cpp)
+// ############################################################################
+// ============================================================================
+//  AcquisitionTask
+//  - GP2Y1014AU: tiap DUST_PERIOD_MS, burst DUST_PULSES pulsa LED (timing datasheet:
+//    LED ON, tunggu 280 us, baca ADC, LED OFF setelah total 320 us, siklus 10 ms),
+//    ambil median -> RawSample.
+//  - BME680: library BSEC2 (mode LP, output tiap 3 s) -> callback -> RawSample.
+//  - Mencatat sampling period, jitter, dan missed sample (evidence timing).
+//  - Satu-satunya task yang memakai I2C, jadi bus I2C tidak perlu mutex.
+// ============================================================================
+static Bsec2    envSensor;
+static uint8_t  bmeAddr  = 0;
+static bool     envReady = false;
+static uint32_t envSeq   = 0;
+static uint32_t dustSeq  = 0;
+static uint8_t  lastIaqAcc = 0;
+
+static uint8_t  bsecState[BSEC_MAX_STATE_BLOB_SIZE];
+static bool     bsecStateValid   = false;
+static uint32_t lastStateSaveMs  = 0;
+static bool     savedAtFullAcc   = false;
+
+// Konfigurasi BSEC untuk BME680: supply 3,3 V, mode LP (3 s), riwayat kalibrasi 4 hari.
+// Tanpa ini BSEC memakai konfigurasi default yang tidak cocok dengan mode LP
+// (updateSubscription gagal dengan status 14 = BSEC_W_SU_SAMPLERATEMISMATCH).
+static const uint8_t bsecConfig[] = {
+#include "config/bme680/bme680_iaq_33v_3s_4d/bsec_iaq.txt"
+};
+
+static bsecSensor sensorList[] = {
+  BSEC_OUTPUT_CO2_EQUIVALENT,
+  BSEC_OUTPUT_BREATH_VOC_EQUIVALENT,
+  BSEC_OUTPUT_IAQ,
+  BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_TEMPERATURE,
+  BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_HUMIDITY,
+  BSEC_OUTPUT_RAW_PRESSURE
+};
+
+// ---------------------------------------------------------------------------
+static void pushSample(const RawSample &s) {
+  if (xQueueSend(qSample, &s, 0) != pdTRUE) gStats.sampleDropped++;
+}
+
+static void sendEnvFaultSample() {
+  RawSample s;
+  memset(&s, 0, sizeof(s));
+  s.source = SRC_ENV;
+  s.drvOk  = 0;
+  s.seq    = ++envSeq;
+  s.tUs    = esp_timer_get_time();
+  s.co2 = s.bvoc = s.iaq = s.temp = s.hum = s.presHpa = NAN;
+  pushSample(s);
+}
+
+// Dipanggil dari dalam envSensor.run() (konteks AcquisitionTask)
+static void envCallback(const bme68xData data, const bsecOutputs outputs, Bsec2 bsec) {
+  (void)data; (void)bsec;
+  if (!outputs.nOutputs) return;
+
+  RawSample s;
+  memset(&s, 0, sizeof(s));
+  s.source = SRC_ENV;
+  s.drvOk  = 1;
+  s.seq    = ++envSeq;
+  s.tUs    = esp_timer_get_time();
+  s.co2 = s.bvoc = s.iaq = s.temp = s.hum = s.presHpa = NAN;
+
+  for (uint8_t i = 0; i < outputs.nOutputs; i++) {
+    const bsecData &o = outputs.output[i];
+    switch (o.sensor_id) {
+      case BSEC_OUTPUT_CO2_EQUIVALENT:                      s.co2 = o.signal; s.co2Acc = o.accuracy; break;
+      case BSEC_OUTPUT_BREATH_VOC_EQUIVALENT:               s.bvoc = o.signal; break;
+      case BSEC_OUTPUT_IAQ:                                 s.iaq = o.signal; s.iaqAcc = o.accuracy; break;
+      case BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_TEMPERATURE: s.temp = o.signal; break;
+      case BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_HUMIDITY:    s.hum = o.signal; break;
+      case BSEC_OUTPUT_RAW_PRESSURE:                        s.presHpa = o.signal; break;
+      default: break;
+    }
+  }
+  // BSEC2 memberi tekanan dalam Pa (BSEC lama dalam hPa)
+  if (!isnan(s.presHpa) && s.presHpa > 2000.0f) s.presHpa /= 100.0f;
+
+  lastIaqAcc = s.iaqAcc;
+  gStats.envSamples++;
+  pushSample(s);
+}
+
+// ---------------------------------------------------------------------------
+static uint8_t detectBme() {
+  const uint8_t addrs[] = { BME68X_I2C_ADDR_LOW, BME68X_I2C_ADDR_HIGH };  // 0x76, 0x77
+  for (uint8_t a : addrs) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) return a;
+  }
+  return 0;
+}
+
+static void loadBsecState() {
+  Preferences p;
+  p.begin("bsec", true);
+  if (p.getBytesLength("state") == BSEC_MAX_STATE_BLOB_SIZE) {
+    p.getBytes("state", bsecState, BSEC_MAX_STATE_BLOB_SIZE);
+    bsecStateValid = true;
+  }
+  p.end();
+  logf("[ACQ] BSEC state %s", bsecStateValid ? "ditemukan di NVS" : "belum ada, kalibrasi dari awal");
+}
+
+static void saveBsecState() {
+  if (!envSensor.getState(bsecState)) return;
+  bsecStateValid = true;
+  Preferences p;
+  p.begin("bsec", false);
+  p.putBytes("state", bsecState, BSEC_MAX_STATE_BLOB_SIZE);
+  p.end();
+  logf("[ACQ] BSEC state disimpan ke NVS (iaq acc %u)", lastIaqAcc);
+}
+
+static bool initEnv() {
+  bmeAddr = detectBme();
+  if (!bmeAddr) {
+    logf("[ACQ] BME680 tidak terdeteksi di 0x76/0x77");
+    return false;
+  }
+  if (!envSensor.begin(bmeAddr, Wire)) {
+    logf("[ACQ] BSEC begin gagal (bsec=%d, bme=%d)", envSensor.status, envSensor.sensor.status);
+    return false;
+  }
+  if (!envSensor.setConfig(bsecConfig)) {
+    logf("[ACQ] BSEC setConfig gagal (bsec=%d)", envSensor.status);
+    return false;
+  }
+  envSensor.setTemperatureOffset(BME_TEMP_OFFSET_C);
+  if (bsecStateValid && !envSensor.setState(bsecState)) {
+    logf("[ACQ] BSEC setState gagal, lanjut tanpa state");
+  }
+  if (!envSensor.updateSubscription(sensorList, sizeof(sensorList) / sizeof(sensorList[0]),
+                                    BSEC_SAMPLE_RATE_LP)) {
+    if (envSensor.status < BSEC_OK) {   // error (negatif) -> gagal
+      logf("[ACQ] BSEC updateSubscription gagal (bsec=%d)", envSensor.status);
+      return false;
+    }
+    // warning (positif) -> tetap jalan, cukup dicatat
+    logf("[ACQ] BSEC updateSubscription warning (bsec=%d), lanjut", envSensor.status);
+  }
+  envSensor.attachCallback(envCallback);
+  logf("[ACQ] BME680 siap di 0x%02X (BSEC LP, 3 s)", bmeAddr);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+static void sampleDust(int64_t tUs) {
+  // Rata-rata tegangan Vo selama DUST_PULSES siklus (LED ON 0,32 ms setiap 10 ms)
+  uint64_t sum = 0;
+  uint32_t n = 0;
+  for (uint8_t i = 0; i < DUST_PULSES; i++) {
+    uint32_t t0 = micros();
+    digitalWrite(PIN_DUST_LED, LOW);          // LED ON
+    bool ledOn = true;
+    while (micros() - t0 < 10000) {
+      if (ledOn && micros() - t0 >= 320) { digitalWrite(PIN_DUST_LED, HIGH); ledOn = false; }  // LED OFF
+      sum += analogReadMilliVolts(PIN_DUST_AO);
+      n++;
+    }
+    digitalWrite(PIN_DUST_LED, HIGH);
+    taskYIELD();
+  }
+
+  RawSample s;
+  memset(&s, 0, sizeof(s));
+  s.source = SRC_DUST;
+  s.drvOk  = 1;
+  s.seq    = ++dustSeq;
+  s.tUs    = tUs;
+  s.adcMv  = n ? (uint16_t)(sum / n) : 0;
+  s.dustMv = s.adcMv * DUST_DIVIDER_RATIO;
+  s.co2 = s.bvoc = s.iaq = s.temp = s.hum = s.presHpa = NAN;
+  gStats.dustSamples++;
+  pushSample(s);
+}
+
+// ---------------------------------------------------------------------------
+void acquisitionTask(void *arg) {
+  (void)arg;
+  pinMode(PIN_DUST_LED, OUTPUT);
+  digitalWrite(PIN_DUST_LED, HIGH);   // LED debu OFF
+  pinMode(PIN_DUST_AO, INPUT);
+  analogReadResolution(12);
+
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  Wire.setTimeOut(50);
+
+  loadBsecState();
+  envReady = initEnv();
+  if (!envReady) sendEnvFaultSample();
+
+  const int64_t periodUs = (int64_t)DUST_PERIOD_MS * 1000;
+  int64_t  nextDustUs    = esp_timer_get_time();
+  int64_t  lastDustUs    = 0;
+  uint32_t lastRetryMs   = millis();
+
+  for (;;) {
+    // ---------- BME680 / BSEC ----------
+    if (envReady) {
+      if (!envSensor.run()) {
+        if (envSensor.status < BSEC_OK || envSensor.sensor.status < BME68X_OK) {
+          logf("[ACQ] BME680 error (bsec=%d, bme=%d) -> re-init tiap %d ms",
+               envSensor.status, envSensor.sensor.status, ENV_RETRY_MS);
+          envReady    = false;
+          lastRetryMs = millis();
+          sendEnvFaultSample();
+        }
+      }
+    } else if (millis() - lastRetryMs >= ENV_RETRY_MS) {
+      lastRetryMs = millis();
+      envReady = initEnv();
+      if (!envReady) sendEnvFaultSample();
+    }
+
+    // Simpan state BSEC saat pertama kali akurasi penuh, lalu periodik
+    if (envReady && lastIaqAcc >= 3) {
+      if (!savedAtFullAcc || millis() - lastStateSaveMs >= BSEC_STATE_SAVE_MS) {
+        saveBsecState();
+        savedAtFullAcc  = true;
+        lastStateSaveMs = millis();
+      }
+    }
+
+    // ---------- GP2Y1014AU ----------
+    int64_t now = esp_timer_get_time();
+    if (now >= nextDustUs) {
+      if (lastDustUs) {
+        int64_t period = now - lastDustUs;
+        uint32_t jitter = (uint32_t)llabs(period - periodUs);
+        gStats.jitterLastUs = jitter;
+        if (jitter > gStats.jitterMaxUs) gStats.jitterMaxUs = jitter;
+        if (period > periodUs + periodUs / 2) {
+          gStats.missedDustSamples += (uint32_t)(period / periodUs) - 1;
+        }
+      }
+      lastDustUs  = now;
+      nextDustUs += periodUs;
+      if (nextDustUs <= now) nextDustUs = now + periodUs;   // jangan kejar ketinggalan
+      sampleDust(now);
+    }
+
+    // Tidur sampai deadline berikutnya, maks 20 ms agar BSEC tetap dilayani tepat waktu
+    int64_t sleepUs = nextDustUs - esp_timer_get_time();
+    if (sleepUs > 20000) sleepUs = 20000;
+    TickType_t ticks = pdMS_TO_TICKS(sleepUs / 1000);
+    vTaskDelay(ticks > 0 ? ticks : 1);
+  }
+}
+
+// ############################################################################
+//  PROCESSING TASK (task_processing.cpp)
+// ############################################################################
+// ============================================================================
+//  ProcessingTask  (Acquire -> Validate -> Filter/Aggregate -> Classify -> Warn/Publish)
+//  - Validasi : range check, timeout, stale data, sequence & timestamp, sensor health
+//  - Filter   : median per burst (di AcquisitionTask) + moving average
+//  - Klasifikasi : NORMAL / WARNING / CRITICAL dengan hysteresis per parameter,
+//                  SENSOR_FAULT bila ada sensor invalid/timeout
+//  - Output   : AlertCmd ke AlertTask, telemetry ke CommTask, event ke LoggerTask
+// ============================================================================
+
+// ---------------- state internal ----------------
+static RawSample lastDust, lastEnv;
+static bool      haveDust = false, haveEnv = false;
+static uint16_t  dustSameCount = 0, lastAdcMv = 0xFFFF;
+static uint16_t  envSameCount  = 0;
+static MovAvg    avg[CH_COUNT];
+
+static float     value[CH_COUNT];
+static uint8_t   quality[CH_COUNT];
+static uint8_t   level[CH_COUNT];
+static uint8_t   sensorQ[2] = { Q_NO_DATA, Q_NO_DATA };   // [SRC_DUST], [SRC_ENV] untuk event
+static uint8_t   curState = 0xFF, curEnvLevel = 0xFF;      // 0xFF = belum pernah dikirim
+static uint32_t  telemetrySeq = 0;
+
+// ---------------------------------------------------------------------------
+static bool envRangeOk(uint8_t ch, float v) {
+  if (isnan(v)) return false;
+  switch (ch) {
+    case CH_CO2:  return v >= 250.0f && v <= 10000.0f;
+    case CH_TEMP: return v >= -40.0f && v <= 85.0f;
+    case CH_HUM:  return v >= 0.0f   && v <= 100.0f;
+    default:      return true;
+  }
+}
+
+static void ingest(const RawSample &s) {
+  if (s.source == SRC_DUST) {
+    // sequence & timestamp validity
+    if (haveDust) {
+      if (s.seq != lastDust.seq + 1) gStats.seqGaps += (s.seq > lastDust.seq) ? (s.seq - lastDust.seq - 1) : 1;
+      if (s.tUs <= lastDust.tUs) gStats.tsErrors++;
+    }
+    // stale: ADC menempel di nilai yang sama persis
+    if (s.adcMv == lastAdcMv && s.adcMv > DUST_ADC_FLOOR_MV) { if (dustSameCount < 0xFFFF) dustSameCount++; }
+    else dustSameCount = 0;
+    lastAdcMv = s.adcMv;
+
+    gStats.lastDustMv = s.dustMv;
+    bool valid = s.dustMv >= DUST_MIN_VALID_MV && s.dustMv <= DUST_MAX_VALID_MV;
+    if (valid) {
+      float ug = (s.dustMv - gDustVocMv) / DUST_SENS_MV_PER_UG;
+      if (ug < 0) ug = 0;
+      avg[CH_PM].add(ug);
+    } else {
+      avg[CH_PM].reset();
+    }
+    lastDust = s;
+    haveDust = true;
+  } else {
+    if (haveEnv) {
+      if (s.seq != lastEnv.seq + 1) gStats.seqGaps += (s.seq > lastEnv.seq) ? (s.seq - lastEnv.seq - 1) : 1;
+      if (s.tUs <= lastEnv.tUs) gStats.tsErrors++;
+    }
+    if (s.drvOk) {
+      bool same = haveEnv && lastEnv.drvOk &&
+                  s.temp == lastEnv.temp && s.hum == lastEnv.hum && s.presHpa == lastEnv.presHpa;
+      envSameCount = same ? (envSameCount < 0xFFFF ? envSameCount + 1 : envSameCount) : 0;
+
+      if (envRangeOk(CH_CO2, s.co2))   avg[CH_CO2].add(s.co2);   else avg[CH_CO2].reset();
+      if (envRangeOk(CH_TEMP, s.temp)) avg[CH_TEMP].add(s.temp); else avg[CH_TEMP].reset();
+      if (envRangeOk(CH_HUM, s.hum))   avg[CH_HUM].add(s.hum);   else avg[CH_HUM].reset();
+    } else {
+      envSameCount = 0;
+      avg[CH_CO2].reset(); avg[CH_TEMP].reset(); avg[CH_HUM].reset();
+    }
+    lastEnv = s;
+    haveEnv = true;
+  }
+}
+
+// ---------------------------------------------------------------------------
+static void validate(const SimOverrides &sim) {
+  int64_t nowUs   = esp_timer_get_time();
+  bool    inGrace = uptimeMs() < BOOT_GRACE_MS;
+
+  // ----- PM (GP2Y) -----
+  uint8_t q;
+  if (sim.forceFaultDust)                                         q = Q_FAULT;
+  else if (!haveDust)                                             q = inGrace ? Q_NO_DATA : Q_TIMEOUT;
+  else if ((nowUs - lastDust.tUs) / 1000 > DUST_TIMEOUT_MS)       q = Q_TIMEOUT;
+  else if (lastDust.dustMv > DUST_MAX_VALID_MV)                   q = Q_OUT_OF_RANGE;
+  else if (dustSameCount >= DUST_STALE_COUNT)                     q = Q_STALE;
+  else if (avg[CH_PM].mean() > DUST_MAX_UG)                       q = Q_OUT_OF_RANGE;
+  else if (avg[CH_PM].n < 3)                                      q = Q_WARMUP;
+  else                                                            q = Q_OK;
+  quality[CH_PM] = q;
+  value[CH_PM]   = avg[CH_PM].mean();
+
+  // ----- BME680 -----
+  uint8_t base;
+  if (sim.forceFaultEnv)                                          base = Q_FAULT;
+  else if (!haveEnv)                                              base = inGrace ? Q_NO_DATA : Q_TIMEOUT;
+  else if ((nowUs - lastEnv.tUs) / 1000 > ENV_TIMEOUT_MS)         base = Q_TIMEOUT;
+  else if (!lastEnv.drvOk)                                        base = Q_FAULT;
+  else if (envSameCount >= ENV_STALE_COUNT)                       base = Q_STALE;
+  else                                                            base = Q_OK;
+
+  const uint8_t envCh[] = { CH_CO2, CH_TEMP, CH_HUM };
+  const float   rawV[]  = { lastEnv.co2, lastEnv.temp, lastEnv.hum };
+  for (uint8_t i = 0; i < 3; i++) {
+    uint8_t ch = envCh[i];
+    uint8_t cq = base;
+    if (cq == Q_OK && !envRangeOk(ch, rawV[i])) cq = Q_OUT_OF_RANGE;
+    if (cq == Q_OK && ch == CH_CO2 && lastEnv.co2Acc == 0) cq = Q_WARMUP;  // BSEC belum stabil
+    quality[ch] = cq;
+    value[ch]   = avg[ch].mean();
+  }
+
+  // ----- Controlled input (simulasi) menimpa nilai, kecuali sedang fault injection -----
+  for (uint8_t ch = 0; ch < CH_COUNT; ch++) {
+    bool forced = (ch == CH_PM) ? sim.forceFaultDust : sim.forceFaultEnv;
+    if (sim.on[ch] && !forced) { value[ch] = sim.val[ch]; quality[ch] = Q_OK; }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Level dengan hysteresis: naik langsung, turun hanya bila melewati threshold - hyst
+static uint8_t rawLevel(float v, const Thresholds &t, float off) {
+  if (!isnan(t.critHigh) && v >= t.critHigh - off) return 2;
+  if (!isnan(t.critLow)  && v <= t.critLow  + off) return 2;
+  if (!isnan(t.warnHigh) && v >= t.warnHigh - off) return 1;
+  if (!isnan(t.warnLow)  && v <= t.warnLow  + off) return 1;
+  return 0;
+}
+
+static uint8_t levelWithHysteresis(float v, const Thresholds &t, uint8_t prev) {
+  uint8_t l = rawLevel(v, t, 0);
+  if (l >= prev) return l;
+  uint8_t lh = rawLevel(v, t, t.hyst);
+  return lh < prev ? lh : prev;
+}
+
+static void sendTelemetry(const SimOverrides &sim) {
+  OutMsg m;
+  memset(&m, 0, sizeof(m));
+  m.type     = MSG_TELEMETRY;
+  m.uptimeMs = uptimeMs();
+  TelemetryRec &t = m.t;
+  t.pm   = value[CH_PM];
+  t.pmMv = haveDust ? lastDust.dustMv : NAN;
+  t.co2  = value[CH_CO2];
+  t.temp = value[CH_TEMP];
+  t.hum  = value[CH_HUM];
+  bool envOk = haveEnv && lastEnv.drvOk;
+  t.bvoc = envOk ? lastEnv.bvoc : NAN;
+  t.iaq  = envOk ? lastEnv.iaq : NAN;
+  t.pres = envOk ? lastEnv.presHpa : NAN;
+  for (uint8_t ch = 0; ch < CH_COUNT; ch++) t.q[ch] = quality[ch];
+  t.state    = curState;
+  t.envLevel = curEnvLevel;
+  t.co2Acc   = envOk ? lastEnv.co2Acc : 0;
+  t.sim      = sim.on[CH_PM] || sim.on[CH_CO2] || sim.on[CH_TEMP] || sim.on[CH_HUM] ||
+               sim.forceFaultDust || sim.forceFaultEnv;
+  t.seq      = ++telemetrySeq;
+  if (xQueueSend(qOutbox, &m, 0) != pdTRUE) gStats.outboxDropped++;
+
+  logf("[DATA] PM=%.1f(%s) CO2=%.0f(%s,acc%u) T=%.2f(%s) RH=%.1f(%s) IAQ=%.0f P=%.1f | %s%s",
+       t.pm, qualityStr(t.q[CH_PM]), t.co2, qualityStr(t.q[CH_CO2]), t.co2Acc,
+       t.temp, qualityStr(t.q[CH_TEMP]), t.hum, qualityStr(t.q[CH_HUM]),
+       t.iaq, t.pres, stateStr(curState), t.sim ? " [SIM]" : "");
+}
+
+static uint8_t worstQuality(uint8_t a, uint8_t b) { return a > b ? a : b; }
+
+static void sensorEvents() {
+  uint8_t qDust = quality[CH_PM];
+  uint8_t qEnv  = worstQuality(quality[CH_CO2] == Q_WARMUP ? (uint8_t)Q_OK : quality[CH_CO2],
+                               worstQuality(quality[CH_TEMP], quality[CH_HUM]));
+  const uint8_t   now[2]  = { qDust, qEnv };
+  const char     *name[2] = { "GP2Y1014AU", "BME680" };
+  for (uint8_t i = 0; i < 2; i++) {
+    bool wasFault = qualityIsFault(sensorQ[i]);
+    bool isFault  = qualityIsFault(now[i]);
+    if (isFault && (!wasFault || now[i] != sensorQ[i])) {
+      emitEvent("SENSOR_FAULT", SEV_WARNING, "%s %s", name[i], qualityStr(now[i]));
+    } else if (!isFault && wasFault) {
+      emitEvent("SENSOR_RECOVERED", SEV_INFO, "%s %s", name[i], qualityStr(now[i]));
+    }
+    sensorQ[i] = now[i];
+  }
+}
+
+static void classifyAndAct(const AppConfig &cfg, const SimOverrides &sim, bool &stateChanged) {
+  int64_t detectUs = esp_timer_get_time();
+  uint8_t envLevel = 0;
+  bool    anyFault = false;
+
+  for (uint8_t ch = 0; ch < CH_COUNT; ch++) {
+    if (quality[ch] == Q_OK && !isnan(value[ch])) {
+      level[ch] = levelWithHysteresis(value[ch], cfg.th[ch], level[ch]);
+    } else {
+      level[ch] = 0;   // data tidak valid/warmup tidak ikut klasifikasi
+    }
+    if (qualityIsFault(quality[ch])) anyFault = true;
+    if (level[ch] > envLevel) envLevel = level[ch];
+    gStats.chQ[ch]   = quality[ch];
+    gStats.chVal[ch] = value[ch];
+  }
+  uint8_t state = anyFault ? (uint8_t)ST_SENSOR_FAULT : envLevel;
+
+  stateChanged = (state != curState) || (envLevel != curEnvLevel);
+  if (!stateChanged) return;
+
+  // Alasan perubahan: parameter yang melewati threshold / sensor yang fault
+  char reason[72] = "";
+  size_t len = 0;
+  for (uint8_t ch = 0; ch < CH_COUNT && len < sizeof(reason) - 1; ch++) {
+    if (level[ch] > 0) {
+      len += snprintf(reason + len, sizeof(reason) - len, "%s=%.1f(%s) ",
+                      channelName(ch), value[ch], level[ch] == 2 ? "C" : "W");
+    } else if (qualityIsFault(quality[ch])) {
+      len += snprintf(reason + len, sizeof(reason) - len, "%s:%s ", channelName(ch), qualityStr(quality[ch]));
+    }
+  }
+  if (len == 0) strlcpy(reason, "semua parameter normal", sizeof(reason));
+
+  if (state != curState) {
+    Severity sev = (state == ST_CRITICAL) ? SEV_CRITICAL
+                 : (state == ST_NORMAL)   ? SEV_INFO : SEV_WARNING;
+    char type[24];
+    snprintf(type, sizeof(type), "STATE_%s", stateStr(state));
+    emitEvent(type, sev, "%s -> %s: %s",
+              curState == 0xFF ? "BOOT" : stateStr(curState), stateStr(state), reason);
+  }
+
+  curState    = state;
+  curEnvLevel = envLevel;
+  gStats.envState = state;
+  gStats.envLevel = envLevel;
+
+  AlertCmd cmd = { state, envLevel, detectUs };
+  // Kirim ke depan antrean agar alarm tidak tertunda oleh perintah lama
+  if (xQueueSendToFront(qAlert, &cmd, pdMS_TO_TICKS(5)) != pdTRUE) {
+    xQueueReset(qAlert);
+    xQueueSend(qAlert, &cmd, 0);
+  }
+}
+
+// ---------------------------------------------------------------------------
+void processingTask(void *arg) {
+  (void)arg;
+  avg[CH_PM].init(DUST_AVG_WINDOW);
+  avg[CH_CO2].init(ENV_AVG_WINDOW);
+  avg[CH_TEMP].init(ENV_AVG_WINDOW);
+  avg[CH_HUM].init(ENV_AVG_WINDOW);
+  for (uint8_t ch = 0; ch < CH_COUNT; ch++) { value[ch] = NAN; quality[ch] = Q_NO_DATA; level[ch] = 0; }
+  memset(&lastDust, 0, sizeof(lastDust));
+  memset(&lastEnv, 0, sizeof(lastEnv));
+
+  const TickType_t period = pdMS_TO_TICKS(PROCESS_PERIOD_MS);
+  TickType_t nextTick = xTaskGetTickCount() + period;
+  uint32_t secondsSinceTelemetry = 0;
+
+  for (;;) {
+    // Konsumsi sampel sampai waktunya evaluasi periodik
+    TickType_t now  = xTaskGetTickCount();
+    TickType_t wait = (int32_t)(nextTick - now) > 0 ? (nextTick - now) : 0;
+    RawSample s;
+    if (xQueueReceive(qSample, &s, wait) == pdTRUE) {
+      ingest(s);
+      continue;
+    }
+    nextTick += period;
+    if ((int32_t)(nextTick - xTaskGetTickCount()) < 0) nextTick = xTaskGetTickCount() + period;
+
+    AppConfig    cfg = configGet();
+    SimOverrides sim = simGet();
+
+    validate(sim);
+    sensorEvents();
+    bool changed = false;
+    classifyAndAct(cfg, sim, changed);
+
+    secondsSinceTelemetry++;
+    if (changed || secondsSinceTelemetry >= cfg.telemetryPeriodS) {
+      secondsSinceTelemetry = 0;
+      sendTelemetry(sim);
+    }
+  }
+}
+
+// ############################################################################
+//  ALERT TASK (task_alert.cpp)
+// ############################################################################
+// ============================================================================
+//  AlertTask - local warning, tidak bergantung pada Wi-Fi/MQTT
+//  Prioritas tertinggi. Menerima AlertCmd (event-driven) dan menjalankan pola
+//  LED/buzzer secara periodik (ALERT_TICK_MS). Mengukur alert latency:
+//  waktu dari kondisi terdeteksi di ProcessingTask sampai output aktif.
+//
+//  Pola:
+//   NORMAL       : hijau nyala (online) / hijau kedip lambat (offline), buzzer mati
+//   WARNING      : kuning kedip 1 Hz, beep 100 ms tiap 10 s
+//   CRITICAL     : merah kedip 4 Hz, beep 300 ms tiap 1 s
+//   SENSOR_FAULT : kuning & merah bergantian 1 Hz, double-chirp tiap 15 s
+//   (Jika ada sensor fault TETAPI sensor lain CRITICAL -> pola CRITICAL)
+// ============================================================================
+static void setBuzzer(bool on) {
+#if USE_LED_BUZZER
+  digitalWrite(PIN_BUZZER, (on == (bool)BUZZER_ACTIVE_HIGH) ? HIGH : LOW);
+#else
+  (void)on;
+#endif
+}
+
+static void setLeds(bool g, bool y, bool r) {
+#if USE_LED_BUZZER
+  digitalWrite(PIN_LED_GREEN,  g ? HIGH : LOW);
+  digitalWrite(PIN_LED_YELLOW, y ? HIGH : LOW);
+  digitalWrite(PIN_LED_RED,    r ? HIGH : LOW);
+#endif
+#if USE_ONBOARD_LED
+  // Kuning/merah dipetakan ke satu LED biru: WARNING kedip 1 Hz, CRITICAL 4 Hz,
+  // SENSOR_FAULT (kuning/merah bergantian) = nyala terus, NORMAL = mati
+  digitalWrite(PIN_ONBOARD_LED, (y || r) ? HIGH : LOW);
+#endif
+  (void)g; (void)y; (void)r;
+}
+
+static void applyPattern(uint8_t state, uint8_t envLevel, uint32_t t, bool buzzerAllowed) {
+  uint8_t eff = (envLevel >= 2) ? (uint8_t)ST_CRITICAL : state;
+  bool g = false, y = false, r = false, bz = false;
+
+  switch (eff) {
+    case ST_NORMAL:
+      g = gStats.mqttOnline ? true : ((t % 2000) < 1000);
+      break;
+    case ST_WARNING:
+      y  = (t % 1000) < 500;
+      bz = (t % 10000) < 100;
+      break;
+    case ST_CRITICAL:
+      r  = (t % 250) < 125;
+      bz = (t % 1000) < 300;
+      break;
+    case ST_SENSOR_FAULT:
+    default: {
+      r = (t % 1000) < 500;
+      y = !r;
+      uint32_t p = t % 15000;
+      bz = (p < 80) || (p >= 160 && p < 240);
+      break;
+    }
+  }
+  setLeds(g, y, r);
+  setBuzzer(bz && buzzerAllowed);
+}
+
+void alertTask(void *arg) {
+  (void)arg;
+#if USE_LED_BUZZER
+  pinMode(PIN_LED_GREEN, OUTPUT);
+  pinMode(PIN_LED_YELLOW, OUTPUT);
+  pinMode(PIN_LED_RED, OUTPUT);
+  pinMode(PIN_BUZZER, OUTPUT);
+#endif
+#if USE_ONBOARD_LED
+  pinMode(PIN_ONBOARD_LED, OUTPUT);
+#endif
+  setBuzzer(false);
+
+  // Self-test singkat saat boot (bukti indikator berfungsi)
+  setLeds(true, true, true);
+  setBuzzer(true);
+  vTaskDelay(pdMS_TO_TICKS(150));
+  setBuzzer(false);
+  vTaskDelay(pdMS_TO_TICKS(350));
+  setLeds(false, false, false);
+#if !USE_LED_BUZZER
+  logf("[ALERT] LED eksternal & buzzer nonaktif (USE_LED_BUZZER=0); peringatan lokal via Serial%s",
+       USE_ONBOARD_LED ? " + LED bawaan GPIO2" : "");
+#endif
+
+  uint8_t  state = ST_NORMAL, envLevel = 0;
+  uint32_t phaseStart = millis();
+  bool     buzzerCfg  = true;
+  uint32_t lastCfgRead = 0;
+
+  for (;;) {
+    AlertCmd cmd;
+    if (xQueueReceive(qAlert, &cmd, pdMS_TO_TICKS(ALERT_TICK_MS)) == pdTRUE) {
+      state      = cmd.state;
+      envLevel   = cmd.envLevel;
+      phaseStart = millis();
+      applyPattern(state, envLevel, 0, buzzerCfg && !gBuzzerMuted);   // aktif segera
+
+      uint32_t lat = (uint32_t)(esp_timer_get_time() - cmd.detectUs);
+      gStats.alertLatencyLastUs = lat;
+      if (lat > gStats.alertLatencyMaxUs) gStats.alertLatencyMaxUs = lat;
+      logf("[ALERT] >>> LOCAL WARNING: %s <<< (env=%s) latency=%lu us",
+           stateStr(envLevel >= 2 ? (uint8_t)ST_CRITICAL : state), levelStr(envLevel), (unsigned long)lat);
+    }
+
+    if (millis() - lastCfgRead >= 1000) {
+      lastCfgRead = millis();
+      buzzerCfg   = configGet().buzzerEnabled;
+    }
+    applyPattern(state, envLevel, millis() - phaseStart, buzzerCfg && !gBuzzerMuted);
+  }
+}
+
+// ############################################################################
+//  COMM TASK (task_comm.cpp)
+// ############################################################################
+// ============================================================================
+//  CommTask - Wi-Fi, MQTT ThingsBoard, reconnect dengan backoff, store-and-forward
+//  Berjalan di core 0 dengan prioritas rendah: koneksi yang lambat/terputus
+//  TIDAK mengganggu AcquisitionTask/ProcessingTask/AlertTask di core 1.
+//
+//  Topic ThingsBoard:
+//    v1/devices/me/telemetry                 telemetry, event, health
+//    v1/devices/me/attributes                client attributes (publish) & shared attributes (subscribe)
+//    v1/devices/me/attributes/request/1      minta shared attributes saat connect
+//    v1/devices/me/attributes/response/+     jawaban request
+// ============================================================================
+static const char *TOPIC_TELEMETRY  = "v1/devices/me/telemetry";
+static const char *TOPIC_ATTR       = "v1/devices/me/attributes";
+static const char *TOPIC_ATTR_REQ   = "v1/devices/me/attributes/request/1";
+static const char *TOPIC_ATTR_RESP  = "v1/devices/me/attributes/response/+";
+static const char *SHARED_KEYS =
+  "pm_warn,pm_crit,co2_warn,co2_crit,temp_warn,temp_crit,"
+  "hum_warn_high,hum_crit_high,hum_warn_low,hum_crit_low,telemetry_period_s,buzzer_enabled";
+
+static WiFiClient   net;
+static PubSubClient mqtt(net);
+
+static volatile bool attrsDirty = false;   // publish client attributes di loop (bukan di callback)
+
+// ---------------------------------------------------------------------------
+static void putNum(JsonObject o, const char *k, float v, uint8_t decimals) {
+  if (isnan(v)) return;
+  float p = powf(10.0f, decimals);
+  o[k] = roundf(v * p) / p;
+}
+
+static void fillTelemetry(JsonObject v, const TelemetryRec &t) {
+  // Nilai hanya dikirim bila valid/warmup -> dashboard bisa membedakan
+  // "nilai normal" dengan "sensor tidak valid / tidak tersedia".
+  if (qualityHasValue(t.q[CH_PM]))   putNum(v, "pm_est", t.pm, 1);
+  if (qualityHasValue(t.q[CH_CO2]))  putNum(v, "co2", t.co2, 0);
+  if (qualityHasValue(t.q[CH_TEMP])) putNum(v, "temp", t.temp, 2);
+  if (qualityHasValue(t.q[CH_HUM]))  putNum(v, "hum", t.hum, 1);
+  putNum(v, "pm_mv", t.pmMv, 0);
+  putNum(v, "bvoc", t.bvoc, 2);
+  putNum(v, "iaq", t.iaq, 0);
+  putNum(v, "pres", t.pres, 1);
+  v["pm_q"]      = qualityStr(t.q[CH_PM]);
+  v["co2_q"]     = qualityStr(t.q[CH_CO2]);
+  v["temp_q"]    = qualityStr(t.q[CH_TEMP]);
+  v["hum_q"]     = qualityStr(t.q[CH_HUM]);
+  v["co2_acc"]   = t.co2Acc;
+  v["state"]     = stateStr(t.state);
+  v["env_level"] = levelStr(t.envLevel);
+  v["sim"]       = t.sim;
+  v["seq"]       = t.seq;
+}
+
+static bool publishMsg(const OutMsg &m, bool buffered) {
+  JsonDocument doc;
+  int64_t boot = getBootEpochMs();
+  JsonObject v;
+  if (boot > 0) {
+    doc["ts"] = (long long)(boot + m.uptimeMs);   // timestamp asli pengukuran
+    v = doc["values"].to<JsonObject>();
+  } else {
+    v = doc.to<JsonObject>();                     // belum sinkron NTP -> waktu server
+  }
+
+  if (m.type == MSG_TELEMETRY) {
+    fillTelemetry(v, m.t);
+  } else {
+    v["event"]          = m.e.type;
+    v["event_severity"] = sevStr(m.e.severity);
+    v["event_msg"]      = m.e.msg;
+  }
+  if (buffered) v["buffered"] = 1;
+
+  char buf[MQTT_BUFFER_SIZE];
+  size_t n = serializeJson(doc, buf, sizeof(buf));
+  if (n == 0 || n >= sizeof(buf)) return false;
+  return mqtt.publish(TOPIC_TELEMETRY, buf);
+}
+
+static void publishHealth() {
+  JsonDocument doc;
+  doc["uptime_s"]          = (uint32_t)(uptimeMs() / 1000);
+  doc["rssi"]              = WiFi.RSSI();
+  doc["reconnect_count"]   = gStats.mqttReconnects;
+  doc["reconnect_time_ms"] = gStats.lastReconnectMs;
+  doc["buffer_depth"]      = (uint32_t)obDepth();
+  doc["buffer_overflow"]   = gStats.bufOverflow;
+  doc["publish_fail"]      = gStats.mqttPublishFail;
+  doc["heap_free"]         = ESP.getFreeHeap();
+  doc["heap_min"]          = ESP.getMinFreeHeap();
+  doc["pm_status"]         = qualityStr(gStats.chQ[CH_PM]);
+  doc["env_status"]        = qualityStr(gStats.chQ[CH_TEMP]);
+  doc["missed_samples"]    = gStats.missedDustSamples;
+  doc["seq_gaps"]          = gStats.seqGaps;
+  doc["jitter_max_ms"]     = gStats.jitterMaxUs / 1000.0f;
+  doc["alert_latency_ms"]  = gStats.alertLatencyLastUs / 1000.0f;
+  doc["alert_latency_max_ms"] = gStats.alertLatencyMaxUs / 1000.0f;
+  doc["log_dropped"]       = gStats.logDropped;
+  doc["fw_version"]        = FW_VERSION;
+  char buf[MQTT_BUFFER_SIZE];
+  size_t n = serializeJson(doc, buf, sizeof(buf));
+  if (n > 0 && n < sizeof(buf)) mqtt.publish(TOPIC_TELEMETRY, buf);
+}
+
+static void publishClientAttributes() {
+  AppConfig c = configGet();
+  JsonDocument doc;
+  doc["fw_version"]   = FW_VERSION;
+  doc["device_model"] = DEVICE_MODEL;
+  doc["pm_note"]      = "GP2Y1014AU: estimasi kepadatan debu, tidak memisahkan PM2.5/PM10";
+  doc["co2_note"]     = "BME680/BSEC: eCO2 (CO2-equivalent dari VOC), bukan NDIR";
+  doc["dust_voc_mv"]  = (float)gDustVocMv;
+  doc["cur_pm_warn"]  = c.th[CH_PM].warnHigh;
+  doc["cur_pm_crit"]  = c.th[CH_PM].critHigh;
+  doc["cur_co2_warn"] = c.th[CH_CO2].warnHigh;
+  doc["cur_co2_crit"] = c.th[CH_CO2].critHigh;
+  doc["cur_temp_warn"] = c.th[CH_TEMP].warnHigh;
+  doc["cur_temp_crit"] = c.th[CH_TEMP].critHigh;
+  doc["cur_hum_warn_high"] = c.th[CH_HUM].warnHigh;
+  doc["cur_hum_crit_high"] = c.th[CH_HUM].critHigh;
+  doc["cur_hum_warn_low"]  = c.th[CH_HUM].warnLow;
+  doc["cur_hum_crit_low"]  = c.th[CH_HUM].critLow;
+  doc["cur_telemetry_period_s"] = c.telemetryPeriodS;
+  doc["cur_buzzer_enabled"]     = c.buzzerEnabled;
+  char buf[MQTT_BUFFER_SIZE];
+  size_t n = serializeJson(doc, buf, sizeof(buf));
+  if (n > 0 && n < sizeof(buf)) mqtt.publish(TOPIC_ATTR, buf);
+}
+
+// ---------------------------------------------------------------------------
+// Konfigurasi dari ThingsBoard: divalidasi lokal dulu, baru dipakai.
+static void applyRemoteConfig(JsonVariantConst obj) {
+  if (obj.isNull()) return;
+  AppConfig c = configGet();
+  bool changed = false;
+
+  auto setF = [&](const char *k, float &f) {
+    JsonVariantConst x = obj[k];
+    if (!x.isNull() && (x.is<float>() || x.is<int>())) { f = x.as<float>(); changed = true; }
+  };
+  setF("pm_warn",       c.th[CH_PM].warnHigh);
+  setF("pm_crit",       c.th[CH_PM].critHigh);
+  setF("co2_warn",      c.th[CH_CO2].warnHigh);
+  setF("co2_crit",      c.th[CH_CO2].critHigh);
+  setF("temp_warn",     c.th[CH_TEMP].warnHigh);
+  setF("temp_crit",     c.th[CH_TEMP].critHigh);
+  setF("hum_warn_high", c.th[CH_HUM].warnHigh);
+  setF("hum_crit_high", c.th[CH_HUM].critHigh);
+  setF("hum_warn_low",  c.th[CH_HUM].warnLow);
+  setF("hum_crit_low",  c.th[CH_HUM].critLow);
+  if (!obj["telemetry_period_s"].isNull()) {
+    c.telemetryPeriodS = obj["telemetry_period_s"].as<uint16_t>();
+    changed = true;
+  }
+  if (!obj["buzzer_enabled"].isNull()) {
+    c.buzzerEnabled = obj["buzzer_enabled"].as<bool>();
+    changed = true;
+  }
+  if (!changed) return;
+
+  char reason[64];
+  if (configValidate(c, reason, sizeof(reason))) {
+    AppConfig old = configGet();
+    if (memcmp(&old, &c, sizeof(c)) == 0) { attrsDirty = true; return; }
+    configSet(c);
+    configSave(c);
+    emitEvent("CONFIG_APPLIED", SEV_INFO, "PM %.0f/%.0f CO2 %.0f/%.0f T %.1f/%.1f",
+              c.th[CH_PM].warnHigh, c.th[CH_PM].critHigh, c.th[CH_CO2].warnHigh,
+              c.th[CH_CO2].critHigh, c.th[CH_TEMP].warnHigh, c.th[CH_TEMP].critHigh);
+  } else {
+    emitEvent("CONFIG_REJECTED", SEV_WARNING, "%s", reason);
+  }
+  attrsDirty = true;
+}
+
+static void onMqttMessage(char *topic, byte *payload, unsigned int length) {
+  JsonDocument doc;
+  if (deserializeJson(doc, payload, length)) {
+    logf("[COMM] payload tidak valid di %s", topic);
+    return;
+  }
+  if (strncmp(topic, "v1/devices/me/attributes/response/", 34) == 0) {
+    applyRemoteConfig(doc["shared"]);
+  } else if (strcmp(topic, TOPIC_ATTR) == 0) {
+    applyRemoteConfig(doc.as<JsonVariantConst>());
+  }
+}
+
+// ---------------------------------------------------------------------------
+static void checkNtp() {
+  if (gStats.ntpSynced) return;
+  time_t now = time(nullptr);
+  if (now > 1700000000) {   // sudah > Nov 2023 -> waktu valid
+    int64_t epochMs = (int64_t)now * 1000;
+    setBootEpochMs(epochMs - uptimeMs());
+    gStats.ntpSynced = 1;
+    logf("[COMM] NTP sinkron, epoch=%lld", (long long)now);
+  }
+}
+
+static bool mqttConnect() {
+  char clientId[32];
+  snprintf(clientId, sizeof(clientId), "esp32-aq-%08lX", (unsigned long)(ESP.getEfuseMac() & 0xFFFFFFFF));
+  if (!mqtt.connect(clientId, TB_TOKEN, nullptr)) return false;
+  mqtt.subscribe(TOPIC_ATTR);
+  mqtt.subscribe(TOPIC_ATTR_RESP);
+  char req[256];
+  snprintf(req, sizeof(req), "{\"sharedKeys\":\"%s\"}", SHARED_KEYS);
+  mqtt.publish(TOPIC_ATTR_REQ, req);
+  publishClientAttributes();
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+void commTask(void *arg) {
+  (void)arg;
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  configTime(0, 0, NTP_SERVER1, NTP_SERVER2);
+
+  mqtt.setServer(TB_HOST, TB_PORT);
+  mqtt.setBufferSize(MQTT_BUFFER_SIZE);
+  mqtt.setCallback(onMqttMessage);
+  mqtt.setKeepAlive(30);
+  mqtt.setSocketTimeout(15);
+
+  uint32_t backoff       = MQTT_BACKOFF_MIN_MS;
+  uint32_t nextAttemptMs = 0;
+  uint32_t wifiLostMs    = millis();
+  uint32_t offlineSince  = millis();
+  uint32_t lastHealth    = 0, lastDrain = 0;
+  bool     everConnected = false;
+  bool     wasOnline     = false;
+  bool     netWasForced  = false;
+  bool     overflowFlag  = false;
+  uint32_t flushedCount  = 0;
+
+  for (;;) {
+    // ---------- uji network loss dari console ----------
+    if (gNetForcedOff && !netWasForced) {
+      mqtt.disconnect();
+      WiFi.disconnect(true);
+      netWasForced = true;
+      logf("[COMM] network dimatikan manual (net off)");
+    } else if (!gNetForcedOff && netWasForced) {
+      WiFi.mode(WIFI_STA);
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+      netWasForced = false;
+      wifiLostMs   = millis();
+      logf("[COMM] network dinyalakan kembali (net on)");
+    }
+
+    bool wifiUp = !gNetForcedOff && WiFi.status() == WL_CONNECTED;
+    gStats.wifiOnline = wifiUp;
+    if (wifiUp) {
+      gStats.rssi = WiFi.RSSI();
+      wifiLostMs  = millis();
+      checkNtp();
+    } else if (!gNetForcedOff && millis() - wifiLostMs > WIFI_RETRY_MS) {
+      wifiLostMs = millis();
+      logf("[COMM] Wi-Fi belum tersambung, mencoba ulang...");
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
+
+    if (wifiUp && mqtt.connected()) mqtt.loop();
+    bool mqttUp = wifiUp && mqtt.connected();
+
+    // ---------- deteksi putus ----------
+    if (wasOnline && !mqttUp) {
+      wasOnline    = false;
+      offlineSince = millis();
+      emitEvent("NETWORK_LOST", SEV_WARNING, "wifi=%s mqtt_state=%d", wifiUp ? "up" : "down", mqtt.state());
+    }
+
+    // ---------- reconnect dengan exponential backoff ----------
+    if (wifiUp && !mqttUp && (int32_t)(millis() - nextAttemptMs) >= 0) {
+      logf("[COMM] MQTT connect ke %s:%d ...", TB_HOST, TB_PORT);
+      if (mqttConnect()) {
+        mqttUp    = true;
+        wasOnline = true;
+        backoff   = MQTT_BACKOFF_MIN_MS;
+        if (everConnected) {
+          gStats.mqttReconnects++;
+          gStats.lastReconnectMs = millis() - offlineSince;
+          emitEvent("RECONNECTED", SEV_INFO, "offline %lu s, buffer %u pesan",
+                    (unsigned long)(gStats.lastReconnectMs / 1000), (unsigned)obDepth());
+        } else {
+          emitEvent("CONNECTED", SEV_INFO, "MQTT ThingsBoard tersambung");
+        }
+        everConnected = true;
+      } else {
+        logf("[COMM] MQTT gagal rc=%d, coba lagi %lu ms", mqtt.state(), (unsigned long)backoff);
+        nextAttemptMs = millis() + backoff;
+        backoff = (backoff * 2 > MQTT_BACKOFF_MAX_MS) ? MQTT_BACKOFF_MAX_MS : backoff * 2;
+      }
+    }
+    gStats.mqttOnline = mqttUp;
+
+    // ---------- outbox: kirim langsung atau simpan ----------
+    OutMsg m;
+    while (xQueueReceive(qOutbox, &m, 0) == pdTRUE) {
+      bool sent = mqttUp && publishMsg(m, false);
+      if (!sent) {
+        if (mqttUp) gStats.mqttPublishFail++;
+        if (!obPush(m)) {
+          gStats.bufOverflow++;
+          if (!overflowFlag) {
+            overflowFlag = true;
+            emitEvent("BUFFER_OVERFLOW", SEV_WARNING, "buffer penuh, data tertua dibuang");
+          }
+        }
+      }
+    }
+
+    // ---------- kuras offline buffer (butuh NTP agar timestamp benar) ----------
+    if (mqttUp && gStats.ntpSynced && millis() - lastDrain >= DRAIN_INTERVAL_MS) {
+      lastDrain = millis();
+      for (uint8_t i = 0; i < DRAIN_BATCH; i++) {
+        if (!obPeek(m)) break;
+        if (!publishMsg(m, true)) { gStats.mqttPublishFail++; break; }
+        obPop();
+        flushedCount++;
+        gStats.bufFlushed++;
+      }
+      if (flushedCount > 0 && obDepth() == 0) {
+        emitEvent("BUFFER_FLUSHED", SEV_INFO, "%lu pesan offline terkirim", (unsigned long)flushedCount);
+        flushedCount = 0;
+        overflowFlag = false;
+      }
+    }
+
+    if (mqttUp && attrsDirty) {
+      attrsDirty = false;
+      publishClientAttributes();
+    }
+
+    if (mqttUp && millis() - lastHealth >= HEALTH_PERIOD_MS) {
+      lastHealth = millis();
+      publishHealth();
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+// ############################################################################
+//  LOGGER TASK (task_logger.cpp)
+// ############################################################################
+// ============================================================================
+//  LoggerTask - satu-satunya penulis Serial; mencatat event & sensor fault ke
+//  LittleFS (/events.log, bertahan walau reboot), meneruskan event ke CommTask,
+//  dan mencetak data diagnostik (heap, stack margin, queue, buffer, timing).
+// ============================================================================
+static bool fsReady = false;
+
+static void appendEventToFile(const LogMsg &m) {
+  if (!fsReady) return;
+  File f = LittleFS.open(LOG_FILE, FILE_APPEND);
+  if (!f) return;
+  if (f.size() > LOG_MAX_BYTES) {
+    f.close();
+    LittleFS.remove(LOG_FILE_OLD);
+    LittleFS.rename(LOG_FILE, LOG_FILE_OLD);
+    f = LittleFS.open(LOG_FILE, FILE_APPEND);
+    if (!f) return;
+  }
+  int64_t boot  = getBootEpochMs();
+  int64_t epoch = boot > 0 ? boot + m.uptimeMs : 0;
+  // CSV: uptime_ms,epoch_ms(0 = belum NTP),type,severity,message
+  f.printf("%lld,%lld,%s,%s,%s\n", (long long)m.uptimeMs, (long long)epoch,
+           m.ev.type, sevStr(m.ev.severity), m.ev.msg);
+  f.close();
+}
+
+static void dumpLogFile() {
+  if (!fsReady) { Serial.println("[LOG] LittleFS tidak tersedia"); return; }
+  const char *files[] = { LOG_FILE_OLD, LOG_FILE };
+  Serial.println("----- EVENT LOG (uptime_ms,epoch_ms,type,severity,message) -----");
+  for (const char *path : files) {
+    File f = LittleFS.open(path, FILE_READ);
+    if (!f) continue;
+    while (f.available()) Serial.write(f.read());
+    f.close();
+  }
+  Serial.println("----- END -----");
+}
+
+static void printStack(const char *name, TaskHandle_t h) {
+  if (!h) return;
+  // Di ESP32, high water mark dalam satuan byte
+  Serial.printf(" %s=%u", name, (unsigned)uxTaskGetStackHighWaterMark(h));
+}
+
+static void printDiag() {
+  Serial.printf("[DIAG] t=%lus heap=%u min=%u | stack margin(B):",
+                (unsigned long)(uptimeMs() / 1000), ESP.getFreeHeap(), ESP.getMinFreeHeap());
+  printStack("Acq", hAcq);
+  printStack("Proc", hProc);
+  printStack("Alert", hAlert);
+  printStack("Comm", hComm);
+  printStack("Log", hLogger);
+  printStack("Con", hConsole);
+  Serial.printf("\n[DIAG] queue used: sample %u/%d alert %u/%d log %u/%d outbox %u/%d | buffer ev %u/%d tel %u/%d overflow %lu flushed %lu\n",
+                (unsigned)uxQueueMessagesWaiting(qSample), QLEN_SAMPLE,
+                (unsigned)uxQueueMessagesWaiting(qAlert),  QLEN_ALERT,
+                (unsigned)uxQueueMessagesWaiting(qLog),    QLEN_LOG,
+                (unsigned)uxQueueMessagesWaiting(qOutbox), QLEN_OUTBOX,
+                (unsigned)obEventDepth(), BUF_EVENT_CAP,
+                (unsigned)obTelemetryDepth(), BUF_TELEMETRY_CAP,
+                (unsigned long)gStats.bufOverflow, (unsigned long)gStats.bufFlushed);
+  Serial.printf("[DIAG] sampling: dust=%lu env=%lu missed=%lu seq_gap=%lu ts_err=%lu dropped=%lu jitter last=%.2fms max=%.2fms | alert latency last=%.2fms max=%.2fms\n",
+                (unsigned long)gStats.dustSamples, (unsigned long)gStats.envSamples,
+                (unsigned long)gStats.missedDustSamples, (unsigned long)gStats.seqGaps,
+                (unsigned long)gStats.tsErrors, (unsigned long)gStats.sampleDropped,
+                gStats.jitterLastUs / 1000.0f, gStats.jitterMaxUs / 1000.0f,
+                gStats.alertLatencyLastUs / 1000.0f, gStats.alertLatencyMaxUs / 1000.0f);
+  Serial.printf("[DIAG] net: wifi=%d mqtt=%d ntp=%d rssi=%ld reconnect=%lu (last %lums) publish_fail=%lu log_dropped=%lu outbox_dropped=%lu\n",
+                gStats.wifiOnline, gStats.mqttOnline, gStats.ntpSynced, (long)gStats.rssi,
+                (unsigned long)gStats.mqttReconnects, (unsigned long)gStats.lastReconnectMs,
+                (unsigned long)gStats.mqttPublishFail, (unsigned long)gStats.logDropped,
+                (unsigned long)gStats.outboxDropped);
+  if (fsReady) {
+    Serial.printf("[DIAG] storage: LittleFS %u/%u B\n",
+                  (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes());
+  }
+}
+
+void loggerTask(void *arg) {
+  (void)arg;
+  fsReady = LittleFS.begin(true);   // format otomatis bila belum ada filesystem
+  Serial.printf("[LOG] LittleFS %s\n", fsReady ? "siap" : "GAGAL (event tidak disimpan ke flash)");
+
+  uint32_t lastDiag = millis();
+
+  for (;;) {
+    LogMsg m;
+    if (xQueueReceive(qLog, &m, pdMS_TO_TICKS(200)) == pdTRUE) {
+      float t = m.uptimeMs / 1000.0f;
+      if (m.isEvent) {
+        Serial.printf("[%9.3f] EVENT %-18s %-8s %s\n", t, m.ev.type, sevStr(m.ev.severity), m.ev.msg);
+        appendEventToFile(m);
+        OutMsg o;
+        memset(&o, 0, sizeof(o));
+        o.type     = MSG_EVENT;
+        o.uptimeMs = m.uptimeMs;
+        o.e        = m.ev;
+        if (xQueueSend(qOutbox, &o, pdMS_TO_TICKS(50)) != pdTRUE) gStats.outboxDropped++;
+      } else {
+        Serial.printf("[%9.3f] %s\n", t, m.text);
+      }
+    }
+
+    if (gDumpLogRequest)  { gDumpLogRequest = false; dumpLogFile(); }
+    if (gClearLogRequest) {
+      gClearLogRequest = false;
+      if (fsReady) { LittleFS.remove(LOG_FILE); LittleFS.remove(LOG_FILE_OLD); }
+      Serial.println("[LOG] event log dihapus");
+    }
+
+    if (millis() - lastDiag >= DIAG_PERIOD_MS) {
+      lastDiag = millis();
+      printDiag();
+    }
+  }
+}
+
+// ############################################################################
+//  CONSOLE TASK (task_console.cpp)
+// ############################################################################
+// ============================================================================
+//  ConsoleTask - perintah lewat Serial Monitor (115200, akhiri dengan newline)
+//  Untuk demo: controlled input (memicu WARNING/CRITICAL), fault injection,
+//  uji network loss, kalibrasi debu, dan melihat log.
+// ============================================================================
+static int channelFromName(const char *s) {
+  if (!strcmp(s, "pm"))   return CH_PM;
+  if (!strcmp(s, "co2"))  return CH_CO2;
+  if (!strcmp(s, "temp")) return CH_TEMP;
+  if (!strcmp(s, "hum"))  return CH_HUM;
+  return -1;
+}
+
+static void printHelp() {
+  logf("Perintah:");
+  logf("  status                       ringkasan kondisi");
+  logf("  cfg                          tampilkan threshold aktif");
+  logf("  sim <pm|co2|temp|hum> <nilai> controlled input (contoh: sim pm 200)");
+  logf("  sim <pm|co2|temp|hum> off    matikan simulasi satu parameter");
+  logf("  sim off                      matikan semua simulasi");
+  logf("  fault <pm|env> <on|off>      fault injection paksa (selain cabut kabel)");
+  logf("  net <off|on>                 uji network loss");
+  logf("  buzzer <on|off>              mute/unmute buzzer lokal");
+  logf("  calib dust                   simpan tegangan saat ini sebagai Voc (udara bersih!)");
+  logf("  log | clearlog               tampilkan / hapus event log di flash");
+  logf("  reboot");
+}
+
+static void printStatus() {
+  logf("[STATUS] state=%s env=%s wifi=%d mqtt=%d ntp=%d",
+       stateStr(gStats.envState), levelStr(gStats.envLevel),
+       gStats.wifiOnline, gStats.mqttOnline, gStats.ntpSynced);
+  for (uint8_t ch = 0; ch < CH_COUNT; ch++) {
+    logf("[STATUS]   %-4s = %8.2f  (%s)", channelName(ch), (float)gStats.chVal[ch], qualityStr(gStats.chQ[ch]));
+  }
+  logf("[STATUS] dust Vo=%.0f mV, Voc=%.0f mV, buzzer %s",
+       (float)gStats.lastDustMv, (float)gDustVocMv, gBuzzerMuted ? "MUTED" : "aktif");
+}
+
+static void printCfg() {
+  AppConfig c = configGet();
+  for (uint8_t ch = 0; ch < CH_COUNT; ch++) {
+    const Thresholds &t = c.th[ch];
+    logf("[CFG] %-4s warnHi=%.1f critHi=%.1f warnLo=%.1f critLo=%.1f hyst=%.1f",
+         channelName(ch), t.warnHigh, t.critHigh, t.warnLow, t.critLow, t.hyst);
+  }
+  logf("[CFG] telemetry_period_s=%u buzzer_enabled=%d", c.telemetryPeriodS, c.buzzerEnabled);
+}
+
+static void handleLine(char *line) {
+  char *cmd = strtok(line, " \t");
+  if (!cmd) return;
+  char *a1 = strtok(nullptr, " \t");
+  char *a2 = strtok(nullptr, " \t");
+
+  if (!strcmp(cmd, "help") || !strcmp(cmd, "?")) { printHelp(); return; }
+  if (!strcmp(cmd, "status")) { printStatus(); return; }
+  if (!strcmp(cmd, "cfg"))    { printCfg(); return; }
+
+  if (!strcmp(cmd, "sim") && a1) {
+    SimOverrides s = simGet();
+    if (!strcmp(a1, "off")) {
+      for (uint8_t ch = 0; ch < CH_COUNT; ch++) s.on[ch] = false;
+      simSet(s);
+      emitEvent("SIM_OFF", SEV_INFO, "semua simulasi dimatikan");
+      return;
+    }
+    int ch = channelFromName(a1);
+    if (ch < 0 || !a2) { logf("format: sim <pm|co2|temp|hum> <nilai|off>"); return; }
+    if (!strcmp(a2, "off")) {
+      s.on[ch] = false;
+      emitEvent("SIM_OFF", SEV_INFO, "%s", channelName(ch));
+    } else {
+      s.on[ch]  = true;
+      s.val[ch] = atof(a2);
+      emitEvent("SIM_ON", SEV_INFO, "%s = %.1f (controlled input)", channelName(ch), s.val[ch]);
+    }
+    simSet(s);
+    return;
+  }
+
+  if (!strcmp(cmd, "fault") && a1 && a2) {
+    SimOverrides s = simGet();
+    bool on = !strcmp(a2, "on");
+    if (!strcmp(a1, "pm"))       s.forceFaultDust = on;
+    else if (!strcmp(a1, "env")) s.forceFaultEnv  = on;
+    else { logf("format: fault <pm|env> <on|off>"); return; }
+    simSet(s);
+    emitEvent("FAULT_INJECTION", SEV_INFO, "%s %s", a1, on ? "ON" : "OFF");
+    return;
+  }
+
+  if (!strcmp(cmd, "net") && a1) {
+    gNetForcedOff = !strcmp(a1, "off");
+    logf("[CON] network %s", gNetForcedOff ? "OFF (simulasi putus)" : "ON");
+    return;
+  }
+
+  if (!strcmp(cmd, "buzzer") && a1) {
+    gBuzzerMuted = !strcmp(a1, "off");
+    logf("[CON] buzzer %s", gBuzzerMuted ? "MUTED" : "aktif");
+    return;
+  }
+
+  if (!strcmp(cmd, "calib") && a1 && !strcmp(a1, "dust")) {
+    float mv = gStats.lastDustMv;
+    if (mv > 1500.0f) {
+      logf("[CON] Vo=%.0f mV tidak wajar untuk udara bersih, kalibrasi dibatalkan", mv);
+      return;
+    }
+    dustVocSave(mv);
+    emitEvent("DUST_CALIBRATED", SEV_INFO, "Voc = %.0f mV", mv);
+    return;
+  }
+
+  if (!strcmp(cmd, "log"))      { gDumpLogRequest = true; return; }
+  if (!strcmp(cmd, "clearlog")) { gClearLogRequest = true; return; }
+  if (!strcmp(cmd, "reboot"))   { logf("[CON] reboot..."); vTaskDelay(pdMS_TO_TICKS(300)); ESP.restart(); }
+
+  logf("[CON] perintah tidak dikenal: %s (ketik help)", cmd);
+}
+
+void consoleTask(void *arg) {
+  (void)arg;
+  char    line[64];
+  uint8_t len = 0;
+  vTaskDelay(pdMS_TO_TICKS(1000));
+  logf("[CON] ketik 'help' di Serial Monitor untuk daftar perintah");
+
+  for (;;) {
+    while (Serial.available()) {
+      char c = (char)Serial.read();
+      if (c == '\r') continue;
+      if (c == '\n') {
+        line[len] = 0;
+        if (len) handleLine(line);
+        len = 0;
+      } else if (len < sizeof(line) - 1) {
+        line[len++] = (c >= 'A' && c <= 'Z') ? c + 32 : c;
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+// ############################################################################
+//  SETUP & LOOP
+// ############################################################################
+static void createTaskOrDie(TaskFunction_t fn, const char *name, uint32_t stack,
+                            UBaseType_t prio, TaskHandle_t *h, BaseType_t core) {
+  if (xTaskCreatePinnedToCore(fn, name, stack, nullptr, prio, h, core) != pdPASS) {
+    Serial.printf("[FATAL] gagal membuat %s\n", name);
+    while (true) delay(1000);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.printf("\n\n=== Air Quality & Microclimate Monitor fw %s ===\n", FW_VERSION);
+  Serial.printf("Reset reason: %s\n", resetReasonStr());
+
+  memset((void *)&gStats, 0, sizeof(gStats));
+
+  // IPC: queue
+  qSample = xQueueCreate(QLEN_SAMPLE, sizeof(RawSample));
+  qAlert  = xQueueCreate(QLEN_ALERT,  sizeof(AlertCmd));
+  qLog    = xQueueCreate(QLEN_LOG,    sizeof(LogMsg));
+  qOutbox = xQueueCreate(QLEN_OUTBOX, sizeof(OutMsg));
+  if (!qSample || !qAlert || !qLog || !qOutbox) {
+    Serial.println("[FATAL] gagal membuat queue");
+    while (true) delay(1000);
+  }
+
+  obInit();
+  configInit();   // juga membuat mutex config & sim
+  dustVocLoad();
+  Serial.printf("[CFG] Dust Voc = %.0f mV\n", (float)gDustVocMv);
+
+  emitEvent("BOOT", SEV_INFO, "fw %s reset=%s", FW_VERSION, resetReasonStr());
+
+  // Logger dulu supaya semua log awal tercetak
+  createTaskOrDie(loggerTask,      "LoggerTask",      STACK_LOGGER,      PRIO_LOGGER,      &hLogger,  1);
+  createTaskOrDie(alertTask,       "AlertTask",       STACK_ALERT,       PRIO_ALERT,       &hAlert,   1);
+  createTaskOrDie(processingTask,  "ProcessingTask",  STACK_PROCESSING,  PRIO_PROCESSING,  &hProc,    1);
+  createTaskOrDie(acquisitionTask, "AcquisitionTask", STACK_ACQUISITION, PRIO_ACQUISITION, &hAcq,     1);
+  createTaskOrDie(commTask,        "CommTask",        STACK_COMM,        PRIO_COMM,        &hComm,    0);
+  createTaskOrDie(consoleTask,     "ConsoleTask",     STACK_CONSOLE,     PRIO_CONSOLE,     &hConsole, 1);
+}
+
+void loop() {
+  // Semua pekerjaan ada di task FreeRTOS
+  vTaskDelete(nullptr);
+}
